@@ -133,6 +133,35 @@ function prefixQuotedRootRelatives(code) {
   return changed ? out : null;
 }
 
+// Normalize path comparisons after URL literals have had their chance to be
+// rewritten. If a catch-all already prefixed a template with ${base}, remove
+// that prefix here: stripBase() wants the app-relative path.
+function normalizePathComparisons(code) {
+  let changed = false;
+  let result = code.replace(
+    /((?:\$?[A-Za-z_][\w$]*)(?:\??\.[A-Za-z_][\w$]*)*?)(\??)\.pathname(\s*(?:===|!==)\s*|\s*\.(?:startsWith|endsWith)\(\s*)(['"`])((?:\$\{base\})?\/[^'"`]*)\4/g,
+    (match, expr, optional, op, quote, path) => {
+      changed = true;
+      if (quote === '`' && path.startsWith('${base}')) {
+        path = path.slice('${base}'.length);
+      }
+      const access =
+        optional === '?.' && /^\s*\./.test(op) ? `stripBase(${expr})?` : `stripBase(${expr})`;
+      return `${access}${op}${quote}${path}${quote}`;
+    }
+  );
+  // A later catch-all pass may have re-prefixed a template literal that was
+  // already normalized. Strip it again so the operation is idempotent.
+  result = result.replace(
+    /(\bstripBase\([^)]*\))(\s*(?:===|!==)\s*|\s*\.(?:startsWith|endsWith)\(\s*)(['"`])((?:\$\{base\})\/[^'"`]*)\3/g,
+    (match, expr, op, quote, path) => {
+      changed = true;
+      return `${expr}${op}${quote}${path.slice('${base}'.length)}${quote}`;
+    }
+  );
+  return changed ? result : null;
+}
+
 export function rootPathPreprocess() {
   return {
     name: 'root-path-preprocess',
@@ -145,10 +174,13 @@ export function rootPathPreprocess() {
         'openTerminalSocket',
         'machineRequest',
         'openMachineSocket',
-        'readTerminalStream'
+        'readTerminalStream',
+        // args are path suffixes appended to an already-prefixed base
+        'commentsRequest'
       ]);
       let modified = argMasker.mask(content);
       let needsBase = false;
+      let needsStripBase = false;
       const isModuleScript = attributes && attributes.context === 'module';
 
       const hasBaseImport = /import\s*\{[^}]*base[^}]*\}\s*from\s*['"]\$app\/paths['"]/.test(modified);
@@ -164,14 +196,21 @@ export function rootPathPreprocess() {
         }
       );
 
-      // 1b. Transform goto(`/...`) — template literal args starting with /
-      // Matches goto(`/path...`) and goto(`/path${var}...`)
-      // Inserts ${base} after the opening backtick so the path becomes ${base}/path...
+      // 1b. Transform goto(`/...`) — incl. query-only roots like `/?q=...`.
       modified = modified.replace(
-        /\bgoto\(\s*\x60(\/[a-z])/g,
+        /\bgoto\(\s*\x60(\/[a-z?])/g,
         (match, pathStart) => {
           needsBase = true;
           return `goto(\`\${base}${pathStart}`;
+        }
+      );
+
+      // 1c. goto('...' + expr) — concat forms; prefix the string at runtime.
+      modified = modified.replace(
+        /\bgoto\(\s*(['"])(\/[^'"]*)\1\s*\+/g,
+        (match, quote, path) => {
+          needsBase = true;
+          return `goto(\`\${base}\` + ${quote}${path}${quote} + `;
         }
       );
 
@@ -279,14 +318,10 @@ export function rootPathPreprocess() {
         }
       );
 
-      // 10. Catch-all: transform template literals starting with /path
-      // Handles patterns like: condition ? `/path/${var}` : `/other/${var}`
-      // and standalone: `/c/${id}`, `/admin/settings/models?id=${...}`, etc.
-      // Transforms backtick+slash+letter to backtick+${base}+slash+letter
-      // But only in contexts where the backtick opens a template literal
-      // (not inside already-transformed ${base}` expressions)
+      // 10. Catch-all: template literals from backtick+slash ('/...', `/?...`);
+      // backtick+'$' is skipped (already transformed).
       modified = modified.replace(
-        /\x60(\/[a-z])/g,
+        /\x60(\/[a-z?])/g,
         (match, pathStart) => {
           // Check if this is already preceded by ${base} — avoid double-transforming
           // The previous transformations produce patterns like: `${base}/path`
@@ -297,12 +332,29 @@ export function rootPathPreprocess() {
         }
       );
 
-      // 11. Inject base import if transformations were made
-      if (needsBase && !hasBaseImport && !isModuleScript) {
-        modified = `import { base } from '$app/paths';\n${modified}`;
+      const normalizedPaths = normalizePathComparisons(modified);
+      if (normalizedPaths !== null) {
+        modified = normalizedPaths;
+        needsStripBase = true;
       }
 
-      if (!needsBase) return undefined;
+      if (!needsBase && !needsStripBase) return undefined;
+
+      if (!isModuleScript) {
+        const hasStripBaseImport =
+          /import\s*\{[^}]*stripBase[^}]*\}\s*from\s*['"]\$lib\/root-path(?:\.js)?['"]/.test(modified);
+        const imports = [];
+        if (needsBase && !hasBaseImport) imports.push("import { base } from '$app/paths';");
+        if (needsStripBase && !hasStripBaseImport) {
+          imports.push("import { stripBase } from '$lib/root-path.js';");
+        }
+        if (imports.length) {
+          const leadingNewline = modified.startsWith('\n') ? '\n' : '';
+          const body = leadingNewline ? modified.slice(1) : modified;
+          const importBlock = imports.map((line) => `\t${line}`).join('\n');
+          modified = `${leadingNewline}${importBlock}\n${body}`;
+        }
+      }
 
       return { code: argMasker.unmask(modified) };
     },
@@ -312,33 +364,24 @@ export function rootPathPreprocess() {
 
       let modified = content;
       let needsBase = false;
+      let needsStripBase = false;
 
-      // Transform href="/..." — skip external URLs, anchors, mailto
+      // Transform href="/..." and URL-valued custom attributes like
+      // createModalCloseHref="/...". Skip external URLs and anchors.
       modified = modified.replace(
-        /\bhref="([^"]+)"/g,
-        (match, path) => {
-          if (path.startsWith('/') && !path.startsWith('//')) {
-            needsBase = true;
-            return `href="{base}${path}"`;
-          }
-          return match;
+        /\b([A-Za-z][\w-]*[Hh]ref|href)=(["'])(\/[^"']*)\2/g,
+        (match, name, quote, path) => {
+          if (path.startsWith('//')) return match;
+          needsBase = true;
+          return name === 'href'
+            ? `${name}=${quote}{base}${path}${quote}`
+            : `${name}={\`\${base}${path}\`}`;
         }
       );
 
+      // Transform href={`/path...`} — '?' included for query-only roots.
       modified = modified.replace(
-        /\bhref='([^']+)'/g,
-        (match, path) => {
-          if (path.startsWith('/') && !path.startsWith('//')) {
-            needsBase = true;
-            return `href='{base}${path}'`;
-          }
-          return match;
-        }
-      );
-
-      // Transform href={`/path...`} in Svelte expressions
-      modified = modified.replace(
-        /\bhref=\{\x60(\/[a-z])/g,
+        /\bhref=\{\x60(\/[a-z?])/g,
         (match, pathStart) => {
           needsBase = true;
           return `href={\`\${base}${pathStart}`;
@@ -422,20 +465,13 @@ export function rootPathPreprocess() {
         }
       }
 
-      // Catch-all: transform template literals starting with /path in markup
-      // Handles patterns like: condition ? `/path/${var}` : `/other/${var}`
-      // and href={...`/path/...`...}, ternary expressions in Svelte markup
-      // Must run BEFORE the needsBase check so files with only template-literal
-      // paths (no href="/..." or goto('/...')) are still transformed.
-      // Skips <script>/<style> regions: Svelte runs the markup hook before the
-      // script hook, and script bodies are already handled there (with call-arg
-      // masking); injecting here would double-prefix masked helper spans.
+      // Catch-all for markup: template literals '/...', '/?...' (script/style blanked).
       {
         const blanked = modified
           .replace(/<script[\s\S]*?<\/script>/g, (m) => m.replace(/[^\n]/g, ' '))
           .replace(/<style[\s\S]*?<\/style>/g, (m) => m.replace(/[^\n]/g, ' '));
         modified = modified.replace(
-          /\x60(\/[a-z])/g,
+          /\x60(\/[a-z?])/g,
           (match, pathStart, offset) => {
             if (blanked[offset] !== modified[offset]) return match;
             needsBase = true;
@@ -479,26 +515,39 @@ export function rootPathPreprocess() {
         }
       }
 
-      if (!needsBase) return undefined;
+      const normalizedPaths = normalizePathComparisons(modified);
+      if (normalizedPaths !== null) {
+        modified = normalizedPaths;
+        needsStripBase = true;
+      }
 
-      // Inject base import into <script> tag
+      if (!needsBase && !needsStripBase) return undefined;
+
       const hasBaseImport = /import\s*\{[^}]*base[^}]*\}\s*from\s*['"]\$app\/paths['"]/.test(modified);
-      if (!hasBaseImport) {
+      const hasStripBaseImport = /import\s*\{[^}]*stripBase[^}]*\}\s*from\s*['"]\$lib\/root-path(?:\.js)?['"]/.test(modified);
+      const imports = [];
+      if (needsBase && !hasBaseImport) imports.push("import { base } from '$app/paths';");
+      if (needsStripBase && !hasStripBaseImport) {
+        imports.push("import { stripBase } from '$lib/root-path.js';");
+      }
+      if (imports.length) {
+        const importBlock = imports.map((line) => `\t${line}`).join('\n') + '\n';
         let replaced = false;
         modified = modified.replace(
           /<script(?![^>]*\bcontext\s*=\s*["']module["'])([^>]*)>\n/,
           (match, attrs) => {
             replaced = true;
-            return `<script${attrs}>\n\timport { base } from '$app/paths';\n`;
+            return `<script${attrs}>\n${importBlock}`;
           }
         );
         if (!replaced) {
-          modified = modified.replace(
-            /<script([^>]*)>\n/,
-            (match, attrs) => {
-              return `<script${attrs}>\n\timport { base } from '$app/paths';\n`;
-            }
-          );
+          modified = modified.replace(/<script([^>]*)>\n/, (match, attrs) => {
+            replaced = true;
+            return `<script${attrs}>\n${importBlock}`;
+          });
+        }
+        if (!replaced) {
+          modified = `<script>\n${importBlock}</script>\n${modified}`;
         }
       }
 

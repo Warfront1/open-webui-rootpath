@@ -6,7 +6,7 @@ Instead of forking open-webui and modifying source files, this overlay repo:
 
 1. **Clones upstream** open-webui at a pinned version (inside Docker)
 2. **Applies 3 small patches** to infrastructure files not covered by the transform script
-3. **Injects 1 new file** — a Svelte preprocessor that automatically transforms all `.svelte` files at build time
+3. **Injects 2 new files** — a Svelte preprocessor that transforms `.svelte` files at build time, plus a small runtime helper for comparing paths against the root
 4. **Runs a Python transform script** that applies backend and frontend config changes (env.py, main.py, models.py, svelte.config.js, vite.config.ts, constants.ts, layout, etc.)
 5. **Builds the Docker image** with a sentinel root path (`/__WEBUI_ROOT_PATH__/`)
 6. **At container startup**, an entrypoint script replaces the sentinel with the actual `WEBUI_ROOT_PATH` value
@@ -110,6 +110,7 @@ location /openwebui {
 2. Push to main — CI builds automatically
 3. If CI fails, check the workflow logs for which patch failed
 4. Fix the patch file or update `transforms/backend-rootpath.py`
+   (a moved transform anchor fails the build instead of shipping a broken image)
 5. Push the fix
 
 ## Architecture
@@ -120,6 +121,7 @@ location /openwebui {
 | `entrypoint.sh` | Runtime script that replaces the sentinel root path with the actual `WEBUI_ROOT_PATH` value |
 | `patches/*.patch` | Unified diffs for upstream files not covered by the transform script (env example, Google Drive/OneDrive pickers) |
 | `inject/src/lib/root-path-preprocess.js` | Svelte preprocessor (the core innovation) |
+| `inject/src/lib/root-path.js` | Runtime `stripBase()` helper for upstream route comparisons |
 | `transforms/backend-rootpath.py` | Python script that applies backend and frontend config changes (replaces most patches) |
 | `scripts/apply.sh` | Extract patched source via Docker |
 | `UPSTREAM_VERSION` | Git ref to build against |
