@@ -12,6 +12,15 @@ import os
 import re
 
 
+TRANSFORM_ERRORS = []
+
+
+def fail(filepath, message):
+    """Record a stale anchor; the build fails after checking every transform."""
+    print(f"  [warn] {filepath} — {message}")
+    TRANSFORM_ERRORS.append((filepath, message))
+
+
 def insert_import_after_future(content, import_line):
     """Insert an import line after any from __future__ imports and module docstrings."""
     pattern = r'^((?:(?:""".*?"""|\'\'\'.*?\'\'\')\n*)?(?:from __future__ import [^\n]+\n)*)'
@@ -22,13 +31,35 @@ def insert_import_after_future(content, import_line):
     return import_line + '\n' + content
 
 
-def must_replace(content, filepath, anchor, old, new, count=None):
-    """str.replace that logs [warn] instead of silently no-op'ing when the anchor moved upstream."""
+def replace_if_found(content, old, new, count=None):
     replaced = content.replace(old, new) if count is None else content.replace(old, new, count)
-    if replaced == content:
-        print(f"  [warn] {filepath} — could not find {anchor} anchor; skipping")
+    return replaced, replaced != content
+
+
+def must_replace(content, filepath, anchor, old, new, count=None, allow_multiple=False):
+    """Replace an anchor or record a stale-anchor failure for the build."""
+    if count is None and not allow_multiple and content.count(old) > 1:
+        fail(filepath, f"{anchor} anchor is ambiguous ({content.count(old)} matches)")
+        return content, False
+    replaced, found = replace_if_found(content, old, new, count)
+    if not found:
+        fail(filepath, f"could not find {anchor} anchor")
         return content, False
     return replaced, True
+
+
+def insert_imports(content, anchor, imports):
+    """Insert import lines after the line containing anchor, matching its indent."""
+    at = content.find(anchor)
+    if at == -1:
+        return content, False
+    line_start = content.rfind('\n', 0, at) + 1
+    indent = content[line_start:at]
+    line_end = content.find('\n', at)
+    if line_end == -1:
+        return content + '\n' + ''.join(f'{indent}{line}\n' for line in imports), True
+    addition = ''.join(f'{indent}{line}\n' for line in imports)
+    return content[: line_end + 1] + addition + content[line_end + 1 :], True
 
 
 def transform_env_py(path):
@@ -63,7 +94,8 @@ WEBUI_ROOT_PATH = os.environ.get('WEBUI_ROOT_PATH', '')
             anchored = True
             break
     if not anchored:
-        print(f"  [warn] {filepath} — could not find WEBUI_BUILD_HASH anchor; skipping")
+        fail(filepath, "could not find WEBUI_BUILD_HASH anchor")
+        return
 
     with open(filepath, 'w') as f:
         f.write(content)
@@ -87,7 +119,7 @@ def transform_main_py(path):
                 1,
             )
         else:
-            print(f"  [warn] {filepath} — could not find LOG_FORMAT import anchor; skipping import")
+            fail(filepath, "could not find LOG_FORMAT import anchor")
 
     content, _ = must_replace(
         content,
@@ -106,6 +138,7 @@ def transform_main_py(path):
         "manifest logo src",
         "'src': '/static/logo.png'",
         "'src': f'{WEBUI_ROOT_PATH}/static/logo.png'",
+        allow_multiple=True,
     )
     content, _ = must_replace(
         content, filepath, "manifest action", "'action': '/'", "'action': f'{WEBUI_ROOT_PATH}/'"
@@ -186,18 +219,14 @@ def transform_svelte_config(path):
     # 2. Add rootPathPreprocess to preprocess — handle both array and non-array forms
     #    Upstream may use: preprocess: [vitePreprocess()] or preprocess: vitePreprocess()
     if 'preprocess: [rootPathPreprocess()' not in content:
-        content, applied = must_replace(
+        content, applied = replace_if_found(
             content,
-            filepath,
-            "preprocess array",
             "preprocess: [vitePreprocess()]",
             "preprocess: [rootPathPreprocess(), vitePreprocess()]",
         )
         if not applied:
-            content, _ = must_replace(
+            content, applied = replace_if_found(
                 content,
-                filepath,
-                "preprocess non-array",
                 "preprocess: vitePreprocess()",
                 "preprocess: [rootPathPreprocess(), vitePreprocess()]",
             )
@@ -209,7 +238,7 @@ def transform_svelte_config(path):
             count=1,
         )
     if 'preprocess: [rootPathPreprocess()' not in content:
-        print(f"  [warn] {filepath} — could not find preprocess anchor; pipeline not extended")
+        fail(filepath, "could not find preprocess anchor; pipeline not extended")
 
     # 3. Add WEBUI_BASE_PATH constant before the config object
     if 'WEBUI_BASE_PATH' not in content:
@@ -332,28 +361,37 @@ def transform_layout_svelte(path):
     with open(filepath, 'r') as f:
         content = f.read()
 
+    socket_old = "path: '/ws/socket.io'"
+    socket_new = "path: `${base}/ws/socket.io`"
+    calendar_old = "'/calendar'"
+    calendar_new = "`${base}/calendar`"
     changed = False
 
-    # Fix Socket.IO path: '/ws/socket.io' → `${base}/ws/socket.io`
-    # The preprocessor handles this too, but SvelteKit's build optimizer can
-    # inline `base` to an empty string inside object literals, so we need to
-    # ensure the source uses `${base}` explicitly before the build runs.
-    if "path: '/ws/socket.io'" in content:
-        content = content.replace(
-            "path: '/ws/socket.io'",
-            "path: `${base}/ws/socket.io`",
-        )
+    # The preprocessor handles the socket path too, but SvelteKit's build
+    # optimizer can inline `base` to an empty string inside object literals.
+    if socket_new not in content:
+        content, _ = must_replace(content, filepath, "socket.io path", socket_old, socket_new)
         changed = True
-        if "import { base } from '$app/paths'" not in content and "from '$app/paths'" not in content:
-            content = content.replace(
-                "import { ",
-                "import { base } from '$app/paths';\nimport { ",
-                1,
-            )
+
+    # notify()'s quoted '/calendar' arg reaches goto(path) on click — a shape
+    # the preprocessor deliberately leaves alone in scripts.
+    if calendar_old in content:
+        content = content.replace(calendar_old, calendar_new)
+        changed = True
+    elif calendar_new not in content:
+        content, _ = must_replace(
+            content, filepath, "calendar notification path", calendar_old, calendar_new
+        )
 
     if not changed:
         print(f"  [skip] {filepath} — no changes needed")
         return
+
+    if "import { base } from '$app/paths'" not in content:
+        content, inserted = insert_imports(content, "import { ", ["import { base } from '$app/paths';"])
+        if not inserted:
+            fail(filepath, "could not find an import anchor")
+            return
 
     with open(filepath, 'w') as f:
         f.write(content)
@@ -444,6 +482,143 @@ def transform_models_db_py(path):
     print(f"  [done] {filepath}")
 
 
+def transform_search_router_py(path):
+    """Search result urls feed goto()/Copy link in SearchModal.svelte."""
+    filepath = os.path.join(path, 'backend/open_webui/routers/search.py')
+    if not os.path.exists(filepath):
+        return
+    with open(filepath) as f:
+        content = f.read()
+    if 'WEBUI_ROOT_PATH' in content:
+        return
+    content = insert_import_after_future(content, 'from open_webui.env import WEBUI_ROOT_PATH')
+    content, _ = must_replace(
+        content,
+        filepath,
+        "append_result url",
+        "url=url,\n",
+        "url=f'{WEBUI_ROOT_PATH}' + url,\n",
+    )
+    with open(filepath, 'w') as f:
+        f.write(content)
+    print(f"  [done] {filepath}")
+
+
+def transform_nav_leftovers(path):
+    """Source-aware navigation fixes the generic preprocessor cannot infer.
+
+    Most path comparisons are handled by root-path-preprocess.js. These are
+    plain .ts modules (no Svelte preprocessor), URL values being built rather
+    than compared, and expression shapes the preprocessor leaves alone.
+    """
+    base_import = "import { base } from '$app/paths';"
+    strip_import = "import { stripBase } from '$lib/root-path.js';"
+    goto_nav = "import { goto } from '$app/navigation';"
+    targets = (
+        (
+            'src/lib/components/chat/Tabs/tabs.ts',
+            "import { v4 as uuidv4 } from 'uuid';",
+            (strip_import,),
+            (
+                ("if (url.pathname.startsWith('/workspace/functions')) return null;",
+                 "if (stripBase(url).startsWith('/workspace/functions')) return null;"),
+                (".test(\n\t\t\turl.pathname\n\t\t)", ".test(\n\t\t\tstripBase(url)\n\t\t)"),
+                ("const path = url.pathname.replace(/\\/$/, '') || '/';",
+                 "const path = stripBase(url).replace(/\\/$/, '') || '/';"),
+            ),
+        ),
+        (
+            'src/lib/components/chat/Tabs/Page.svelte',
+            goto_nav,
+            (strip_import,),
+            (
+                ("$: path = $url.pathname.replace(/\\/$/, '');",
+                 "$: path = stripBase($url).replace(/\\/$/, '');"),
+            ),
+        ),
+        (
+            'src/lib/components/chat/Placeholder/folderChat.ts',
+            goto_nav,
+            (base_import,),
+            (
+                ("const href = `/c/${chat.id}`;", "const href = `${base}/c/${chat.id}`;"),
+            ),
+        ),
+        (
+            'src/lib/utils/tether.ts',
+            goto_nav,
+            (base_import, strip_import),
+            (
+                ("if (location.pathname.endsWith('/auth')) await goto('/');",
+                 "if (stripBase(location).endsWith('/auth')) await goto(`${base}/`);"),
+                ("void goto('/').catch((error) => complete(error.message || 'Could not open chat.'));",
+                 "void goto(`${base}/`).catch((error) => complete(error.message || 'Could not open chat.'));"),
+            ),
+        ),
+        (
+            'src/routes/(app)/folders/[folderId]/+page.ts',
+            "import { redirect } from '@sveltejs/kit';",
+            (base_import,),
+            (
+                ("redirect(303, `/auth?redirect=", "redirect(303, `${base}/auth?redirect="),
+                ("redirect(303, `/?error=", "redirect(303, `${base}/?error="),
+            ),
+        ),
+        (
+            'src/routes/auth/+page.svelte',
+            goto_nav,
+            (base_import,),
+            (
+                ("|| $page.url.searchParams.get('redirect') || '/';",
+                 "|| $page.url.searchParams.get('redirect') || `${base}/`;"),
+                ("goto(redirectPath || '/');", "goto(redirectPath || `${base}/`);"),
+            ),
+        ),
+        (
+            'src/lib/components/chat/Tabs.svelte',
+            "import { beforeNavigate } from '$app/navigation';",
+            (strip_import,),
+            (
+                ("decodeURIComponent(url.pathname.slice(3))",
+                 "decodeURIComponent(stripBase(url).slice(3))"),
+                ("tab.href?.startsWith('/workspace/')",
+                 "stripBase(tab.href ?? '').startsWith('/workspace/')"),
+            ),
+        ),
+    )
+    for rel, anchor, imports, pairs in targets:
+        filepath = os.path.join(path, rel)
+        if not os.path.exists(filepath):
+            print(f"  [skip] {filepath} — file does not exist")
+            continue
+        with open(filepath) as f:
+            content = f.read()
+        missing = [(old, new) for old, new in pairs if new not in content]
+        if not missing:
+            continue
+        missing_imports = [line for line in imports if line not in content]
+        if missing_imports:
+            content, inserted = insert_imports(content, anchor, missing_imports)
+            if not inserted:
+                fail(filepath, f"could not find import anchor {anchor!r}")
+                continue
+        applied = 0
+        warn = ''
+        for old, new in missing:
+            if old not in content:
+                warn += f' {old[:44]!r}'
+                continue
+            content = content.replace(old, new, 1)
+            applied += 1
+        if warn:
+            fail(filepath, f"anchor(s) not found:{warn}")
+            continue
+        if applied:
+            with open(filepath, 'w') as f:
+                f.write(content)
+            print(f"  [done] {filepath}")
+
+
 def transform_notes_py(path):
     """Prefix rebuilt file links in the notes migration with the root path.
 
@@ -487,20 +662,12 @@ def transform_notes_py(path):
 
 
 def transform_chat_home_route(path):
-    """Root-path-match the layout-level chat home route.
-
-    The layout-level Chat.svelte's followRoute() keys home-page initialization
-    on the quoted comparison
-    '$page.url.pathname === '/'' — a shape the Svelte preprocessor
-    intentionally leaves alone because quoted strings in script regions are
-    usually API-path composition fragments. Under a root path the pathname is
-    base-prefixed, so followRoute() matched nothing: initNewChat() never ran,
-    the chat pane stayed on its spinner, and the model selector never mounted.
+    """Root-path-match Chat.svelte's home URL state.
 
     initNewChat's mainChatHref home value (consumed by the Tabs address-bar
-    sync) and the temporary-chat toggle's goto('/' + search) compose
-    root-relative URLs the same way, so both are built with `${base}` here.
-    WEBUI_ROOT_PATH '' makes these byte-identical to upstream's at the root.
+    sync) is stored with the base prefix. The Svelte preprocessor normalizes
+    the URL comparisons against it. WEBUI_ROOT_PATH '' keeps the root
+    deployment byte-identical to upstream's.
     """
     filepath = os.path.join(path, 'src/lib/components/chat/Chat.svelte')
     if not os.path.exists(filepath):
@@ -510,44 +677,34 @@ def transform_chat_home_route(path):
     with open(filepath, 'r') as f:
         content = f.read()
 
-    if '${base}/`' in content:
+    main_old = "mainChatHref = '/';\n\t\tif (url?.pathname === '/') {"
+    main_new = "mainChatHref = `${base}/`;\n\t\tif (url?.pathname === '/') {"
+    goto_old = "goto(`/${search}`)"
+    goto_new = "goto(`${base}/${search}`)"
+    needs_main = main_new not in content
+    needs_goto = goto_new not in content
+    if not needs_main and not needs_goto:
         print(f"  [skip] {filepath} — home route already base-matched")
         return
 
     if "import { base } from '$app/paths'" not in content:
-        content, _ = must_replace(
+        content, inserted = insert_imports(
             content,
-            filepath,
-            "$app/navigation import",
             "import { goto, beforeNavigate, afterNavigate } from '$app/navigation';",
-            "import { goto, beforeNavigate, afterNavigate } from '$app/navigation';\n"
-            "import { base } from '$app/paths';",
-            count=1,
+            ["import { base } from '$app/paths';"],
         )
+        if not inserted:
+            fail(filepath, "could not find $app/navigation import anchor")
+            return
 
-    content, _ = must_replace(
-        content,
-        filepath,
-        "followRoute home check",
-        "$page.params.folderId || $page.url.pathname === '/'",
-        "$page.params.folderId || $page.url.pathname === `${base}/`",
-    )
-
-    content, _ = must_replace(
-        content,
-        filepath,
-        "mainChatHref home init",
-        "mainChatHref = '/';\n\t\tif (url?.pathname === '/') {",
-        "mainChatHref = `${base}/`;\n\t\tif (url?.pathname === `${base}/`) {",
-    )
-
-    content, _ = must_replace(
-        content,
-        filepath,
-        "temporary-chat toggle goto",
-        "goto(`/${search}`)",
-        "goto(`${base}/${search}`)",
-    )
+    if needs_main:
+        content, _ = must_replace(
+            content, filepath, "mainChatHref home init", main_old, main_new
+        )
+    if needs_goto:
+        content, _ = must_replace(
+            content, filepath, "temporary-chat toggle goto", goto_old, goto_new
+        )
 
     with open(filepath, 'w') as f:
         f.write(content)
@@ -592,18 +749,18 @@ def transform_markdown_note_links(path):
             content,
         )
         if count == 0:
-            print(f"  [warn] {filepath} — goto(url.pathname...) anchor not found")
+            fail(filepath, "goto(url.pathname...) anchor not found")
             continue
 
         if "import { base } from '$app/paths'" not in content:
-            if "import { goto } from '$app/navigation';" in content:
-                content = content.replace(
-                    "import { goto } from '$app/navigation';",
-                    "import { goto } from '$app/navigation';\nimport { base } from '$app/paths';",
-                    1,
-                )
-            else:
-                print(f"  [warn] {filepath} — could not find $app/navigation goto import; skipping import")
+            content, inserted = insert_imports(
+                content,
+                "import { goto } from '$app/navigation';",
+                ["import { base } from '$app/paths';"],
+            )
+            if not inserted:
+                fail(filepath, "could not find $app/navigation goto import")
+                continue
 
         with open(filepath, 'w') as f:
             f.write(content)
@@ -658,10 +815,9 @@ def transform_auths_logout_redirect(path):
             content = content.replace(old, new, 1)
             replaced += 1
         else:
-            print(f"  [warn] {filepath} — anchor not found: {old[:56]}...")
+            fail(filepath, f"anchor not found: {old[:56]}...")
 
     if replaced == 0:
-        print(f"  [warn] {filepath} — no anchors matched; file left unchanged")
         return
 
     # Extend the existing $lib/constants import with WEBUI_BASE_URL
@@ -674,7 +830,8 @@ def transform_auths_logout_redirect(path):
             1,
         )
     elif not import_match:
-        print(f"  [warn] {filepath} — could not find $lib/constants import; skipping import")
+        fail(filepath, "could not find $lib/constants import")
+        return
 
     with open(filepath, 'w') as f:
         f.write(content)
@@ -708,11 +865,9 @@ def transform_terminals_py(path):
         print(f"  [skip] {filepath} — terminal port-proxy Location rebuild not present")
         return
 
-    env_import = "from open_webui.env import AIOHTTP_CLIENT_SESSION_SSL, ENABLE_TOOL_SERVERS"
-    if env_import in content:
-        content = content.replace(env_import, env_import + ", WEBUI_ROOT_PATH", 1)
-    else:
-        print(f"  [warn] {filepath} — could not find open_webui.env import anchor; skipping import")
+    content = insert_import_after_future(
+        content, 'from open_webui.env import WEBUI_ROOT_PATH'
+    )
 
     content = content.replace(
         port_anchor,
@@ -745,10 +900,15 @@ def main():
     transform_chat_home_route(clone_path)
     transform_markdown_note_links(clone_path)
     transform_auths_logout_redirect(clone_path)
+    transform_nav_leftovers(clone_path)
     transform_notes_py(clone_path)
+    transform_search_router_py(clone_path)
     transform_terminals_py(clone_path)
     transform_app_html(clone_path, root_path)
 
+    if TRANSFORM_ERRORS:
+        print(f"Failed: {len(TRANSFORM_ERRORS)} transform anchor(s) need updating.")
+        sys.exit(1)
     print("Done.")
 
 
