@@ -576,7 +576,7 @@ def transform_nav_leftovers(path):
         ),
         (
             'src/lib/components/chat/Tabs.svelte',
-            "import { beforeNavigate } from '$app/navigation';",
+            "import { beforeNavigate",
             (strip_import,),
             (
                 ("decodeURIComponent(url.pathname.slice(3))",
@@ -880,6 +880,108 @@ def transform_terminals_py(path):
     print(f"  [done] {filepath}")
 
 
+def transform_tabs_history_paths(path):
+    """Normalize the tab history's first-path-segment comparison."""
+    filepath = os.path.join(path, 'src/lib/components/chat/Tabs.svelte')
+    if not os.path.exists(filepath):
+        print(f"  [skip] {filepath} — file does not exist")
+        return
+
+    with open(filepath, 'r') as f:
+        content = f.read()
+
+    old = "active.href?.split('/')[1] === location.pathname.split('/')[1]"
+    if old not in content:
+        print(f"  [skip] {filepath} — tab history comparison already root-path aware")
+        return
+
+    content = content.replace(
+        old,
+        "active.href && stripBase(new URL(active.href, location.origin)).split('/')[1] === stripBase(location).split('/')[1]",
+        1,
+    )
+
+    strip_import = "import { stripBase } from '$lib/root-path.js';"
+    if strip_import not in content:
+        content, inserted = insert_imports(content, "import { beforeNavigate", [strip_import])
+        if not inserted:
+            fail(filepath, "could not find $app/navigation import anchor")
+            return
+
+    with open(filepath, 'w') as f:
+        f.write(content)
+    print(f"  [done] {filepath}")
+
+
+def transform_resource_links(path):
+    """Prefix runtime resource links built in plain TypeScript."""
+    filepath = os.path.join(path, 'src/lib/utils/index.ts')
+    if not os.path.exists(filepath):
+        print(f"  [skip] {filepath} — file does not exist")
+        return
+
+    with open(filepath, 'r') as f:
+        content = f.read()
+
+    if 'export function resourceLink(' not in content:
+        print(f"  [skip] {filepath} — resource links not present")
+        return
+
+    if '${WEBUI_BASE_URL}${path}' in content:
+        print(f"  [skip] {filepath} — resource links already base-prefixed")
+        return
+
+    content, _ = must_replace(
+        content,
+        filepath,
+        "resourceLink return",
+        "\treturn query.size ? `${path}?${query}` : path;",
+        "\treturn query.size ? `${WEBUI_BASE_URL}${path}?${query}` : `${WEBUI_BASE_URL}${path}`;",
+    )
+
+    with open(filepath, 'w') as f:
+        f.write(content)
+    print(f"  [done] {filepath}")
+
+
+def transform_settings_routes(path):
+    """Root-path-prefix settings navigation and normalize settings parsing."""
+    filepath = os.path.join(path, 'src/lib/utils/settings-routes.ts')
+    if not os.path.exists(filepath):
+        print(f"  [skip] {filepath} — file does not exist")
+        return
+
+    with open(filepath, 'r') as f:
+        content = f.read()
+
+    if '${base}/settings/' in content:
+        print(f"  [skip] {filepath} — settings routes already root-path aware")
+        return
+
+    content = "import { base } from '$app/paths';\n" + content
+
+    content, _ = must_replace(
+        content,
+        filepath,
+        "settingsPath return",
+        "export const settingsPath = (tab: string) =>\n\t`/settings/${SETTINGS_SLUGS[tab] ?? SETTINGS_SLUGS.general}`;",
+        "export const settingsPath = (tab: string) =>\n\t`${base}/settings/${SETTINGS_SLUGS[tab] ?? SETTINGS_SLUGS.general}`;",
+    )
+
+    content, _ = must_replace(
+        content,
+        filepath,
+        "parseSettingsPath pathname",
+        "\tconst match = pathname.match(/^\\/settings(?:\\/(.*?))?\\/?$/);",
+        "\tconst path = base && pathname.startsWith(`${base}/`) ? pathname.slice(base.length) : pathname;\n"
+        "\tconst match = path.match(/^\\/settings(?:\\/(.*?))?\\/?$/);",
+    )
+
+    with open(filepath, 'w') as f:
+        f.write(content)
+    print(f"  [done] {filepath}")
+
+
 def main():
     if len(sys.argv) < 2:
         print(f"Usage: {sys.argv[0]} /path/to/upstream/clone [WEBUI_ROOT_PATH]")
@@ -901,6 +1003,9 @@ def main():
     transform_markdown_note_links(clone_path)
     transform_auths_logout_redirect(clone_path)
     transform_nav_leftovers(clone_path)
+    transform_tabs_history_paths(clone_path)
+    transform_resource_links(clone_path)
+    transform_settings_routes(clone_path)
     transform_notes_py(clone_path)
     transform_search_router_py(clone_path)
     transform_terminals_py(clone_path)

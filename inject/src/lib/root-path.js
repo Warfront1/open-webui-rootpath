@@ -10,3 +10,9 @@ export function stripBase(url) {
 	if (path === base) return '/';
 	return path.startsWith(`${base}/`) ? path.slice(base.length) : path;
 }
+
+export function withBase(path) {
+	if (!path || !base) return path;
+	if (path === base || path.startsWith(`${base}/`)) return path;
+	return path.startsWith('/') ? `${base}${path}` : path;
+}

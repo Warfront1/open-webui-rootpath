@@ -162,6 +162,19 @@ function normalizePathComparisons(code) {
   return changed ? result : null;
 }
 
+function makeBaseExpressionsIdempotent(code, skipMask) {
+  let changed = false;
+  const result = code.replace(
+    /\x60\$\{WEBUI_BASE_URL\}\$\{([^{}]+)\}([^\x60]*)\x60/g,
+    (match, expression, suffix, offset) => {
+      if (skipMask && skipMask[offset] !== code[offset]) return match;
+      changed = true;
+      return `\`\${withBase(${expression})}${suffix}\``;
+    }
+  );
+  return changed ? result : null;
+}
+
 export function rootPathPreprocess() {
   return {
     name: 'root-path-preprocess',
@@ -181,6 +194,7 @@ export function rootPathPreprocess() {
       let modified = argMasker.mask(content);
       let needsBase = false;
       let needsStripBase = false;
+      let needsWithBase = false;
       const isModuleScript = attributes && attributes.context === 'module';
 
       const hasBaseImport = /import\s*\{[^}]*base[^}]*\}\s*from\s*['"]\$app\/paths['"]/.test(modified);
@@ -332,21 +346,34 @@ export function rootPathPreprocess() {
         }
       );
 
+      const idempotentBaseExpressions = isModuleScript
+        ? null
+        : makeBaseExpressionsIdempotent(modified);
+      if (idempotentBaseExpressions !== null) {
+        modified = idempotentBaseExpressions;
+        needsWithBase = true;
+      }
+
       const normalizedPaths = normalizePathComparisons(modified);
       if (normalizedPaths !== null) {
         modified = normalizedPaths;
         needsStripBase = true;
       }
 
-      if (!needsBase && !needsStripBase) return undefined;
+      if (!needsBase && !needsStripBase && !needsWithBase) return undefined;
 
       if (!isModuleScript) {
         const hasStripBaseImport =
           /import\s*\{[^}]*stripBase[^}]*\}\s*from\s*['"]\$lib\/root-path(?:\.js)?['"]/.test(modified);
+        const hasWithBaseImport =
+          /import\s*\{[^}]*withBase[^}]*\}\s*from\s*['"]\$lib\/root-path(?:\.js)?['"]/.test(modified);
         const imports = [];
         if (needsBase && !hasBaseImport) imports.push("import { base } from '$app/paths';");
-        if (needsStripBase && !hasStripBaseImport) {
-          imports.push("import { stripBase } from '$lib/root-path.js';");
+        const rootPathImports = [];
+        if (needsStripBase && !hasStripBaseImport) rootPathImports.push('stripBase');
+        if (needsWithBase && !hasWithBaseImport) rootPathImports.push('withBase');
+        if (rootPathImports.length) {
+          imports.push(`import { ${rootPathImports.join(', ')} } from '$lib/root-path.js';`);
         }
         if (imports.length) {
           const leadingNewline = modified.startsWith('\n') ? '\n' : '';
@@ -365,6 +392,7 @@ export function rootPathPreprocess() {
       let modified = content;
       let needsBase = false;
       let needsStripBase = false;
+      let needsWithBase = false;
 
       // Transform href="/..." and URL-valued custom attributes like
       // createModalCloseHref="/...". Skip external URLs and anchors.
@@ -515,20 +543,33 @@ export function rootPathPreprocess() {
         }
       }
 
+      const baseSkipMask = modified
+        .replace(/<script[\s\S]*?<\/script>/g, (m) => m.replace(/[^\n]/g, ' '))
+        .replace(/<style[\s\S]*?<\/style>/g, (m) => m.replace(/[^\n]/g, ' '));
+      const idempotentBaseExpressions = makeBaseExpressionsIdempotent(modified, baseSkipMask);
+      if (idempotentBaseExpressions !== null) {
+        modified = idempotentBaseExpressions;
+        needsWithBase = true;
+      }
+
       const normalizedPaths = normalizePathComparisons(modified);
       if (normalizedPaths !== null) {
         modified = normalizedPaths;
         needsStripBase = true;
       }
 
-      if (!needsBase && !needsStripBase) return undefined;
+      if (!needsBase && !needsStripBase && !needsWithBase) return undefined;
 
       const hasBaseImport = /import\s*\{[^}]*base[^}]*\}\s*from\s*['"]\$app\/paths['"]/.test(modified);
       const hasStripBaseImport = /import\s*\{[^}]*stripBase[^}]*\}\s*from\s*['"]\$lib\/root-path(?:\.js)?['"]/.test(modified);
+      const hasWithBaseImport = /import\s*\{[^}]*withBase[^}]*\}\s*from\s*['"]\$lib\/root-path(?:\.js)?['"]/.test(modified);
       const imports = [];
       if (needsBase && !hasBaseImport) imports.push("import { base } from '$app/paths';");
-      if (needsStripBase && !hasStripBaseImport) {
-        imports.push("import { stripBase } from '$lib/root-path.js';");
+      const rootPathImports = [];
+      if (needsStripBase && !hasStripBaseImport) rootPathImports.push('stripBase');
+      if (needsWithBase && !hasWithBaseImport) rootPathImports.push('withBase');
+      if (rootPathImports.length) {
+        imports.push(`import { ${rootPathImports.join(', ')} } from '$lib/root-path.js';`);
       }
       if (imports.length) {
         const importBlock = imports.map((line) => `\t${line}`).join('\n') + '\n';
